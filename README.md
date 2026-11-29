@@ -2,6 +2,8 @@
 
 Play cabin audio in your flight's voice channel without leaving the game.
 
+The overlay is optional. You can still play cabin audio from your flight in the dashboard.
+
 ## Download
 
 [Download AirCanadaOverlay.exe](../../releases/latest/download/AirCanadaOverlay.exe)
