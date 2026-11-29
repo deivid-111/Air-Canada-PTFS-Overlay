@@ -1,0 +1,674 @@
+import json
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+import urllib.error
+import urllib.parse
+import urllib.request
+
+APP_NAME = "Air Canada Overlay"
+SERVER = os.environ.get("ACO_SERVER", "https://dashboard.aircanadaptfs.com").rstrip("/")
+IS_WIN = sys.platform.startswith("win")
+
+if IS_WIN:
+    import ctypes
+    import ctypes.wintypes
+    user32 = ctypes.windll.user32
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+BG = "#16181d"
+CARD = "#1f2229"
+TEXT = "#f2f2f2"
+MUTED = "#9aa0aa"
+DIM = "#5b606a"
+RED = "#d22630"
+RED_DARK = "#a51d26"
+BTN = "#2c3038"
+BTN_HOVER = "#3a3f49"
+GREEN = "#3fb37f"
+
+TRACKS = [
+    ("airport_ambience", "Airport"),
+    ("boarding_music", "Boarding"),
+    ("safety_video", "Safety"),
+    ("engine", "Engine"),
+    ("airplane_ambience", "Cabin"),
+    ("deboarding_music", "Deboarding"),
+]
+
+hotkey_state = {"count": 0, "failed": False}
+
+
+def config_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    folder = os.path.join(base, "AirCanadaOverlay")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "config.json")
+
+
+def load_config():
+    try:
+        with open(config_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    try:
+        with open(config_path(), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+    except Exception:
+        pass
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def api(key, method, path, body=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(SERVER + path, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + key)
+    req.add_header("User-Agent", "AirCanadaOverlay/1.0")
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read().decode("utf-8") or "{}"
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        message = "Something went wrong (" + str(e.code) + ")"
+        try:
+            detail = json.loads(e.read().decode("utf-8")).get("detail")
+            if isinstance(detail, str) and detail:
+                message = detail
+        except Exception:
+            pass
+        raise ApiError(e.code, message)
+    except Exception:
+        raise ApiError(0, "Can't reach the dashboard. Check your internet.")
+
+
+def hotkey_loop():
+    MOD_CONTROL = 0x0002
+    MOD_SHIFT = 0x0004
+    MOD_NOREPEAT = 0x4000
+    WM_HOTKEY = 0x0312
+    if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x41):
+        hotkey_state["failed"] = True
+        return
+    msg = ctypes.wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+        if msg.message == WM_HOTKEY:
+            hotkey_state["count"] += 1
+
+
+class Overlay:
+    def __init__(self):
+        self.cfg = load_config()
+        self.root = tk.Tk()
+        self.root.title(APP_NAME)
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.92)
+        self.root.configure(bg=BG)
+        self.root.geometry("+%d+%d" % (int(self.cfg.get("x", 40)), int(self.cfg.get("y", 120))))
+        self.results = queue.Queue()
+        self.visible = True
+        self.seen_hotkeys = 0
+        self.drag_x = 0
+        self.drag_y = 0
+        self.compact = bool(self.cfg.get("compact"))
+        self.view = None
+        self.outer = None
+        self.flights = []
+        self.flight = None
+        self.status = None
+        self.message = ""
+        self.message_bad = False
+        self.busy = False
+        self.vol_level = 70
+        self.vol_job = None
+        self.vol_dragging = False
+        self.hotkey_busy = False
+        self.noactivate = None
+        if self.cfg.get("key"):
+            self.show_loading()
+            self.load_flights()
+        else:
+            self.show_key()
+        self.root.after(50, self.poll)
+        self.root.after(1000, self.keep_on_top)
+        self.root.after(5000, self.refresh_status)
+
+    def run_bg(self, fn, done):
+        def work():
+            try:
+                result = fn()
+                self.results.put((done, result, None))
+            except ApiError as e:
+                self.results.put((done, None, e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def key(self):
+        return self.cfg.get("key", "")
+
+    def call(self, method, path, body=None):
+        key = self.key()
+        return lambda: api(key, method, path, body)
+
+    def handle_auth(self, err):
+        if err and err.status == 401:
+            self.cfg.pop("key", None)
+            save_config(self.cfg)
+            self.show_key(err.message)
+            return True
+        return False
+
+    def frame(self):
+        if self.outer is not None:
+            self.outer.destroy()
+        small = self.compact and self.view == "main"
+        pad = (8, 6) if small else (12, 10)
+        self.outer = tk.Frame(self.root, bg=BG, padx=pad[0], pady=pad[1])
+        self.outer.pack(fill="both", expand=True)
+        return self.outer
+
+    def header(self, parent, title, sub=None, links=()):
+        small = self.compact and self.view == "main"
+        head = tk.Frame(parent, bg=BG)
+        head.pack(fill="x")
+        t = tk.Label(head, text=title, fg=TEXT, bg=BG, font=("Segoe UI Semibold", 10 if small else 13))
+        t.pack(side="left")
+        drag = [head, t]
+        if sub and not small:
+            s = tk.Label(head, text=sub, fg=MUTED, bg=BG, font=("Segoe UI", 10))
+            s.pack(side="left", padx=(8, 0), pady=(3, 0))
+            drag.append(s)
+        self.make_link(head, "X", self.quit).pack(side="right")
+        for text, cmd in reversed(links):
+            self.make_link(head, text, cmd).pack(side="right", padx=(0, 6))
+        for w in drag:
+            w.bind("<ButtonPress-1>", self.start_drag)
+            w.bind("<B1-Motion>", self.do_drag)
+            w.bind("<ButtonRelease-1>", self.end_drag)
+            w.configure(cursor="fleur")
+        return head
+
+    def make_link(self, parent, text, command):
+        l = tk.Label(parent, text=text, fg=MUTED, bg=BG, font=("Segoe UI Semibold", 9), cursor="hand2", padx=3)
+        l.bind("<Button-1>", lambda e: command())
+        l.bind("<Enter>", lambda e: l.configure(fg=RED))
+        l.bind("<Leave>", lambda e: l.configure(fg=MUTED))
+        return l
+
+    def make_button(self, parent, text, command, color=BTN, hover=BTN_HOVER, small=False, enabled=True):
+        b = tk.Label(parent, text=text, fg=TEXT if enabled else DIM, bg=color, font=("Segoe UI", 8 if small else 9),
+                     padx=6 if small else 10, pady=2 if small else 5, cursor="hand2" if enabled else "arrow")
+        b.base_color = color
+        b.enabled = enabled
+        if enabled:
+            b.bind("<Button-1>", lambda e: command())
+            b.bind("<Enter>", lambda e: b.configure(bg=hover if b.base_color == color else b.base_color))
+            b.bind("<Leave>", lambda e: b.configure(bg=b.base_color))
+        return b
+
+    def message_label(self, parent, small=False):
+        self.msg_label = tk.Label(parent, text="", fg=MUTED, bg=BG, font=("Segoe UI", 8 if small else 9),
+                                  anchor="w", justify="left", wraplength=230 if small else 300)
+        self.msg_label.pack(fill="x", pady=(6, 0))
+        self.show_message()
+
+    def show_message(self):
+        if getattr(self, "msg_label", None) is None or not self.msg_label.winfo_exists():
+            return
+        self.msg_label.configure(text=self.message, fg=RED if self.message_bad else MUTED)
+        if self.message:
+            self.msg_label.pack(fill="x", pady=(6, 0))
+        else:
+            self.msg_label.pack_forget()
+
+    def set_message(self, text, bad=False):
+        self.message = text or ""
+        self.message_bad = bad
+        self.show_message()
+
+    def show_loading(self):
+        self.view = "loading"
+        outer = self.frame()
+        self.header(outer, "Cabin audio")
+        tk.Label(outer, text="Loading", fg=MUTED, bg=BG, font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(8, 0))
+        self.after_build(False)
+
+    def show_key(self, error=""):
+        self.view = "key"
+        outer = self.frame()
+        self.header(outer, "Cabin audio")
+        tk.Label(outer, text="Paste your overlay key", fg=TEXT, bg=BG, font=("Segoe UI Semibold", 10), anchor="w").pack(fill="x", pady=(8, 0))
+        tk.Label(outer, text="Make one in the dashboard under Settings, Audio overlay.", fg=MUTED, bg=BG,
+                 font=("Segoe UI", 9), anchor="w", justify="left", wraplength=300).pack(fill="x", pady=(2, 8))
+        row = tk.Frame(outer, bg=BG)
+        row.pack(fill="x")
+        self.key_entry = tk.Entry(row, bg=CARD, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Consolas", 10),
+                                  width=30, highlightthickness=1, highlightbackground=BTN, highlightcolor=RED)
+        self.key_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.key_entry.bind("<Return>", lambda e: self.save_key())
+        self.make_button(row, "Paste", self.paste_key).pack(side="left", padx=(6, 0))
+        bottom = tk.Frame(outer, bg=BG)
+        bottom.pack(fill="x", pady=(8, 0))
+        self.make_button(bottom, "Save", self.save_key, color=RED, hover=RED_DARK).pack(side="right")
+        self.message = error
+        self.message_bad = bool(error)
+        self.message_label(outer)
+        self.after_build(False)
+        self.root.after(100, self.focus_key)
+
+    def focus_key(self):
+        try:
+            self.root.focus_force()
+            self.key_entry.focus_set()
+        except Exception:
+            pass
+
+    def paste_key(self):
+        try:
+            text = self.root.clipboard_get().strip()
+        except Exception:
+            text = ""
+        self.key_entry.delete(0, "end")
+        self.key_entry.insert(0, text)
+
+    def save_key(self):
+        key = self.key_entry.get().strip()
+        if not key:
+            self.set_message("Paste your key first.", True)
+            return
+        self.cfg["key"] = key
+        save_config(self.cfg)
+        self.set_message("Checking your key")
+        self.load_flights()
+
+    def load_flights(self):
+        self.run_bg(self.call("GET", "/api/overlay/me"), self.flights_loaded)
+
+    def flights_loaded(self, data, err):
+        if err:
+            if self.handle_auth(err):
+                return
+            if self.view == "loading" or self.view == "key":
+                if err.status == 403:
+                    self.cfg.pop("key", None)
+                    save_config(self.cfg)
+                    self.show_key(err.message)
+                else:
+                    self.show_retry(err.message)
+            else:
+                self.set_message(err.message, True)
+            return
+        self.username = data.get("username", "")
+        self.flights = data.get("flights") or []
+        saved = self.cfg.get("code")
+        pick = next((f for f in self.flights if f.get("code") == saved), None)
+        if pick is None and len(self.flights) == 1:
+            pick = self.flights[0]
+        if pick:
+            self.select_flight(pick)
+        else:
+            self.show_flights()
+
+    def show_retry(self, error):
+        self.view = "retry"
+        outer = self.frame()
+        self.header(outer, "Cabin audio")
+        self.message = error
+        self.message_bad = True
+        self.message_label(outer)
+        bottom = tk.Frame(outer, bg=BG)
+        bottom.pack(fill="x", pady=(8, 0))
+        self.make_button(bottom, "Try again", self.retry, color=RED, hover=RED_DARK).pack(side="right")
+        self.make_button(bottom, "Change key", self.change_key).pack(side="right", padx=(0, 6))
+        self.after_build(True)
+
+    def retry(self):
+        self.show_loading()
+        self.load_flights()
+
+    def change_key(self):
+        self.cfg.pop("key", None)
+        save_config(self.cfg)
+        self.show_key()
+
+    def flight_title(self, f):
+        return f.get("flight_number") or f.get("code", "")
+
+    def flight_route(self, f):
+        dep = f.get("dep_code") or ""
+        arr = f.get("arr_code") or ""
+        return dep + " to " + arr if dep and arr else ""
+
+    def flight_when(self, f):
+        raw = str(f.get("dep_date") or "")
+        date = raw[0:2] + "/" + raw[2:4] if len(raw) == 8 and raw.isdigit() else raw
+        return (date + " " + str(f.get("dep_time") or "")).strip()
+
+    def show_flights(self):
+        self.view = "flights"
+        outer = self.frame()
+        links = [("Back", lambda: self.show_main())] if self.flight else []
+        self.header(outer, "Pick a flight", links=links)
+        if not self.flights:
+            tk.Label(outer, text="You have no upcoming flights.", fg=MUTED, bg=BG, font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(8, 0))
+        else:
+            box = tk.Frame(outer, bg=BG)
+            box.pack(fill="x", pady=(8, 0))
+            for f in self.flights[:12]:
+                row = tk.Frame(box, bg=BTN, cursor="hand2", padx=10, pady=5)
+                row.pack(fill="x", pady=2)
+                a = tk.Label(row, text=self.flight_title(f), fg=TEXT, bg=BTN, font=("Segoe UI Semibold", 9), anchor="w", width=8)
+                a.pack(side="left")
+                b = tk.Label(row, text=self.flight_route(f), fg=TEXT, bg=BTN, font=("Segoe UI", 9), anchor="w")
+                b.pack(side="left", padx=(6, 0))
+                c = tk.Label(row, text=self.flight_when(f), fg=MUTED, bg=BTN, font=("Segoe UI", 8), anchor="e")
+                c.pack(side="right", padx=(10, 0))
+                parts = [row, a, b, c]
+                for w in parts:
+                    w.bind("<Button-1>", lambda e, fl=f: self.select_flight(fl))
+                    w.bind("<Enter>", lambda e, ps=parts: [p.configure(bg=BTN_HOVER) for p in ps])
+                    w.bind("<Leave>", lambda e, ps=parts: [p.configure(bg=BTN) for p in ps])
+        bottom = tk.Frame(outer, bg=BG)
+        bottom.pack(fill="x", pady=(8, 0))
+        self.make_link(bottom, "Refresh", self.load_flights).pack(side="left")
+        self.make_link(bottom, "Change key", self.change_key).pack(side="right")
+        self.message = ""
+        self.message_label(outer)
+        self.after_build(True)
+
+    def select_flight(self, f):
+        self.flight = f
+        self.cfg["code"] = f.get("code")
+        save_config(self.cfg)
+        self.status = None
+        self.message = ""
+        self.show_main()
+        self.refresh_status(once=True)
+
+    def show_main(self):
+        if not self.flight:
+            self.show_flights()
+            return
+        self.view = "main"
+        small = self.compact
+        outer = self.frame()
+        self.header(outer, self.flight_title(self.flight), self.flight_route(self.flight),
+                    links=[("Flights", self.show_flights), ("Bigger" if small else "Smaller", self.toggle_size)])
+        if not small:
+            self.channel_label = tk.Label(outer, text="", fg=MUTED, bg=BG, font=("Segoe UI", 9), anchor="w")
+            self.channel_label.pack(fill="x", pady=(4, 4))
+        grid = tk.Frame(outer, bg=BG)
+        grid.pack(fill="x", pady=(4, 0) if small else 0)
+        self.track_buttons = {}
+        available = {}
+        if self.status:
+            available = {t.get("id"): t.get("available") for t in self.status.get("tracks", [])}
+        for i, (tid, label) in enumerate(TRACKS):
+            ok = available.get(tid, True)
+            b = self.make_button(grid, label, lambda t=tid: self.play(t), small=small, enabled=ok)
+            b.grid(row=i // 3, column=i % 3, sticky="ew", padx=1 if small else 2, pady=1 if small else 2)
+            self.track_buttons[tid] = b
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="t")
+        self.vol_value = None
+        if not small:
+            vol = tk.Frame(outer, bg=BG)
+            vol.pack(fill="x", pady=(8, 0))
+            tk.Label(vol, text="Volume", fg=MUTED, bg=BG, font=("Segoe UI", 9)).pack(side="left")
+            self.vol_value = tk.Label(vol, text=str(self.vol_level), fg=TEXT, bg=BG, font=("Segoe UI Semibold", 9), width=3)
+            self.vol_value.pack(side="right")
+            self.volume = tk.Scale(vol, from_=0, to=100, orient="horizontal", showvalue=False, bg=BG, fg=TEXT,
+                                   troughcolor=BTN, activebackground=RED, highlightthickness=0, bd=0,
+                                   sliderrelief="flat", sliderlength=14, width=10, length=170)
+            self.volume.set(self.vol_level)
+            self.volume.configure(command=self.set_volume)
+            self.volume.bind("<ButtonPress-1>", lambda e: setattr(self, "vol_dragging", True))
+            self.volume.bind("<ButtonRelease-1>", lambda e: setattr(self, "vol_dragging", False))
+            self.volume.pack(side="right", padx=6)
+        bottom = tk.Frame(outer, bg=BG)
+        bottom.pack(fill="x", pady=(4, 0) if small else (8, 0))
+        self.now_playing = tk.Label(bottom, text="", fg=MUTED, bg=BG, font=("Segoe UI", 8 if small else 9), anchor="w")
+        self.now_playing.pack(side="left")
+        self.make_button(bottom, "Stop", self.stop, color=RED, hover=RED_DARK, small=small).pack(side="right")
+        if not small:
+            self.make_button(bottom, "Leave", self.leave).pack(side="right", padx=(0, 4))
+        self.message_label(outer, small)
+        if not small:
+            hint = "Hotkey busy, close with X" if self.hotkey_busy else "Ctrl+Shift+A to hide or show"
+            tk.Label(outer, text=hint, fg=RED if self.hotkey_busy else MUTED, bg=BG, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(8, 0))
+        self.show_status()
+        self.after_build(True)
+
+    def show_status(self):
+        if self.view != "main":
+            return
+        st = self.status or {}
+        mine = bool(st.get("this_flight"))
+        playing = st.get("track") if mine else None
+        for tid, b in self.track_buttons.items():
+            if not b.enabled:
+                continue
+            b.base_color = RED if tid == playing else BTN
+            b.configure(bg=b.base_color)
+        if st.get("playing") and mine:
+            self.now_playing.configure(text="Playing " + dict(TRACKS).get(st.get("track"), st.get("track_label") or ""), fg=TEXT)
+        elif st.get("playing"):
+            self.now_playing.configure(text="Busy with " + str(st.get("flight") or "another flight"), fg=MUTED)
+        else:
+            self.now_playing.configure(text="Nothing playing", fg=MUTED)
+        if getattr(self, "channel_label", None) is not None and self.channel_label.winfo_exists():
+            if st.get("connected") and st.get("channel"):
+                self.channel_label.configure(text="In " + st.get("channel"), fg=GREEN)
+            else:
+                self.channel_label.configure(text="Join a voice channel, then pick a track", fg=MUTED)
+        if not self.vol_dragging and self.vol_job is None and "volume" in st:
+            try:
+                self.vol_level = int(st.get("volume"))
+            except (TypeError, ValueError):
+                pass
+            if self.vol_value is not None and self.vol_value.winfo_exists():
+                self.volume.configure(command="")
+                self.volume.set(self.vol_level)
+                self.vol_value.configure(text=str(self.vol_level))
+                self.volume.configure(command=self.set_volume)
+
+    def status_loaded(self, data, err):
+        if err:
+            if self.handle_auth(err):
+                return
+            if err.status == 404 or err.status == 403:
+                self.flight = None
+                self.cfg.pop("code", None)
+                save_config(self.cfg)
+                self.load_flights()
+            return
+        old = {t.get("id"): t.get("available") for t in (self.status or {}).get("tracks", [])}
+        self.status = data
+        new = {t.get("id"): t.get("available") for t in data.get("tracks", [])}
+        if self.view == "main" and old != new:
+            self.show_main()
+        else:
+            self.show_status()
+
+    def refresh_status(self, once=False):
+        if self.flight and self.visible and self.view == "main" and not self.busy:
+            code = self.flight.get("code", "")
+            self.run_bg(self.call("GET", "/api/overlay/audio?code=" + urllib.parse.quote(code)), self.status_loaded)
+        if not once:
+            self.root.after(5000, self.refresh_status)
+
+    def action(self, name, body, working):
+        if self.busy or not self.flight:
+            return
+        self.busy = True
+        body = dict(body)
+        body["code"] = self.flight.get("code", "")
+        if working:
+            self.set_message(working)
+        self.run_bg(self.call("POST", "/api/overlay/audio/" + name, body), self.action_done)
+
+    def action_done(self, data, err):
+        self.busy = False
+        if err:
+            if self.handle_auth(err):
+                return
+            self.set_message(err.message, True)
+            return
+        self.set_message("")
+        self.status_loaded(data, None)
+
+    def play(self, tid):
+        self.action("play", {"track": tid, "volume": self.vol_level}, "Starting")
+
+    def stop(self):
+        self.action("stop", {}, "")
+
+    def leave(self):
+        self.action("leave", {}, "")
+
+    def set_volume(self, v):
+        self.vol_level = int(float(v))
+        if self.vol_value is not None:
+            self.vol_value.configure(text=str(self.vol_level))
+        if self.vol_job is not None:
+            self.root.after_cancel(self.vol_job)
+        self.vol_job = self.root.after(350, self.send_volume)
+
+    def send_volume(self):
+        self.vol_job = None
+        if not self.flight:
+            return
+        body = {"code": self.flight.get("code", ""), "volume": self.vol_level}
+        self.run_bg(self.call("POST", "/api/overlay/audio/volume", body), self.volume_done)
+
+    def volume_done(self, data, err):
+        if err:
+            if self.handle_auth(err):
+                return
+            if err.status != 409:
+                self.set_message(err.message, True)
+
+    def toggle_size(self):
+        self.compact = not self.compact
+        self.cfg["compact"] = self.compact
+        save_config(self.cfg)
+        self.show_main()
+
+    def start_drag(self, event):
+        self.drag_x = event.x_root - self.root.winfo_x()
+        self.drag_y = event.y_root - self.root.winfo_y()
+
+    def do_drag(self, event):
+        self.root.geometry("+%d+%d" % (event.x_root - self.drag_x, event.y_root - self.drag_y))
+
+    def end_drag(self, event):
+        self.cfg["x"] = self.root.winfo_x()
+        self.cfg["y"] = self.root.winfo_y()
+        save_config(self.cfg)
+
+    def hwnd(self):
+        return user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+
+    def after_build(self, noactivate):
+        self.root.update_idletasks()
+        self.apply_window_style(noactivate)
+
+    def apply_window_style(self, noactivate=None):
+        if noactivate is None:
+            noactivate = bool(self.noactivate)
+        self.noactivate = noactivate
+        if not IS_WIN:
+            self.root.lift()
+            return
+        GWL_EXSTYLE = -20
+        WS_EX_TOPMOST = 0x00000008
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        h = self.hwnd()
+        style = user32.GetWindowLongW(h, GWL_EXSTYLE) | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        if noactivate:
+            style |= WS_EX_NOACTIVATE
+        else:
+            style &= ~WS_EX_NOACTIVATE
+        user32.SetWindowLongW(h, GWL_EXSTYLE, style)
+        self.force_top()
+
+    def force_top(self):
+        if IS_WIN:
+            HWND_TOPMOST = -1
+            flags = 0x0001 | 0x0002 | 0x0010
+            user32.SetWindowPos(self.hwnd(), HWND_TOPMOST, 0, 0, 0, 0, flags)
+        else:
+            self.root.lift()
+
+    def keep_on_top(self):
+        if self.visible:
+            self.force_top()
+        self.root.after(1000, self.keep_on_top)
+
+    def toggle(self):
+        if self.visible:
+            self.root.withdraw()
+            self.visible = False
+        else:
+            self.root.deiconify()
+            self.root.update_idletasks()
+            self.apply_window_style()
+            self.visible = True
+            self.refresh_status(once=True)
+
+    def poll(self):
+        if hotkey_state["failed"]:
+            hotkey_state["failed"] = False
+            self.hotkey_busy = True
+            if self.view == "main" and not self.compact:
+                self.show_main()
+        if hotkey_state["count"] != self.seen_hotkeys:
+            self.seen_hotkeys = hotkey_state["count"]
+            self.toggle()
+        while True:
+            try:
+                done, result, err = self.results.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                done(result, err)
+            except Exception:
+                pass
+        self.root.after(50, self.poll)
+
+    def quit(self):
+        try:
+            self.cfg["x"] = self.root.winfo_x()
+            self.cfg["y"] = self.root.winfo_y()
+            save_config(self.cfg)
+        except Exception:
+            pass
+        self.root.destroy()
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    if IS_WIN:
+        threading.Thread(target=hotkey_loop, daemon=True).start()
+    Overlay().run()
