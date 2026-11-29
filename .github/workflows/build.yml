@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pyinstaller
+      - run: pip install pyinstaller certifi
       - run: pyinstaller --onefile --noconsole --name AirCanadaOverlay overlay.py
       - uses: softprops/action-gh-release@v2
         with:

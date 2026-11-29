@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import ssl
 import sys
 import threading
 import tkinter as tk
@@ -44,6 +45,19 @@ TRACKS = [
 hotkey_state = {"count": 0, "failed": False}
 
 
+def make_ssl_context():
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+SSL_CONTEXT = make_ssl_context()
+
+
 def config_path():
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     folder = os.path.join(base, "AirCanadaOverlay")
@@ -84,9 +98,8 @@ def api(key, method, path, body=None):
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            raw = r.read().decode("utf-8") or "{}"
-            return json.loads(raw)
+        with urllib.request.urlopen(req, timeout=20, context=SSL_CONTEXT) as r:
+            raw = r.read().decode("utf-8", "replace") or "{}"
     except urllib.error.HTTPError as e:
         message = "Something went wrong (" + str(e.code) + ")"
         try:
@@ -96,8 +109,20 @@ def api(key, method, path, body=None):
         except Exception:
             pass
         raise ApiError(e.code, message)
+    except urllib.error.URLError as e:
+        reason = e.reason
+        if isinstance(reason, ssl.SSLError):
+            raise ApiError(0, "Secure connection failed: " + str(getattr(reason, "reason", "") or reason))
+        raise ApiError(0, "Can't reach the dashboard: " + str(reason))
+    except TimeoutError:
+        raise ApiError(0, "The dashboard took too long to answer. Try again.")
+    except Exception as e:
+        raise ApiError(0, "Can't reach the dashboard: " + str(e))
+    try:
+        data = json.loads(raw)
     except Exception:
-        raise ApiError(0, "Can't reach the dashboard. Check your internet.")
+        raise ApiError(0, "The dashboard isn't updated for the overlay yet.")
+    return data if isinstance(data, dict) else {}
 
 
 def hotkey_loop():
