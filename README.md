@@ -18,13 +18,13 @@ It's safe. The app only talks to the Air Canada dashboard, and all the code is i
 
 ## Setup
 
-1. In the dashboard, go to Settings and click Make a key.
-2. Open the overlay and paste the key.
+1. In the dashboard, go to Settings and click Make a key
+2. Open the overlay and paste the key
 
 ## How to use
 
-1. Join your flight's voice channel.
-2. Pick your flight.
-3. Click a track to play it.
+1. Join your flight's voice channel
+2. Pick your flight
+3. Click a track to play it
 
-Press Ctrl+Shift+A to hide or show the overlay.
+Press Ctrl+Shift+A to hide or show the overlay
