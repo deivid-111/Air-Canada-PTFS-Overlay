@@ -30,8 +30,9 @@ jobs:
           --company-name="Air Canada PTFS"
           --product-name="Air Canada Overlay"
           --file-description="Air Canada Overlay"
-          --file-version=1.0.0.0
-          --product-version=1.0.0.0
+          --file-version=1.${{ github.run_number }}.0.0
+          --product-version=1.${{ github.run_number }}.0.0
+          --onefile-tempdir-spec="{CACHE_DIR}/AirCanadaOverlay/{VERSION}"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.${{ github.run_number }}
