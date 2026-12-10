@@ -4,6 +4,7 @@ import queue
 import ssl
 import sys
 import threading
+import time
 import tkinter as tk
 import urllib.error
 import urllib.parse
@@ -137,12 +138,41 @@ def hotkey_loop():
     MOD_NOREPEAT = 0x4000
     WM_HOTKEY = 0x0312
     if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x41):
-        hotkey_state["failed"] = True
+        poll_hotkey()
         return
     msg = ctypes.wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
         if msg.message == WM_HOTKEY:
             hotkey_state["count"] += 1
+
+
+def poll_hotkey():
+    VK_CONTROL = 0x11
+    VK_SHIFT = 0x10
+    VK_A = 0x41
+    held = False
+    while True:
+        down = (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000 and user32.GetAsyncKeyState(VK_SHIFT) & 0x8000
+                and user32.GetAsyncKeyState(VK_A) & 0x8000)
+        if down and not held:
+            hotkey_state["count"] += 1
+        held = bool(down)
+        time.sleep(0.03)
+
+
+def already_running():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, "Local\\AirCanadaOverlaySingleInstance")
+    globals()["_instance_mutex"] = handle
+    return ctypes.get_last_error() == 183
+
+
+def show_running_window():
+    h = user32.FindWindowW(None, APP_NAME)
+    if h:
+        user32.ShowWindow(h, 5)
+        user32.SetWindowPos(h, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
 
 
 class Overlay:
@@ -213,6 +243,8 @@ class Overlay:
                 self.results.put((done, result, None))
             except ApiError as e:
                 self.results.put((done, None, e))
+            except Exception as e:
+                self.results.put((done, None, ApiError(0, "Something went wrong: " + str(e))))
         threading.Thread(target=work, daemon=True).start()
 
     def key(self):
@@ -755,5 +787,8 @@ class Overlay:
 
 if __name__ == "__main__":
     if IS_WIN:
+        if already_running():
+            show_running_window()
+            sys.exit(0)
         threading.Thread(target=hotkey_loop, daemon=True).start()
     Overlay().run()
