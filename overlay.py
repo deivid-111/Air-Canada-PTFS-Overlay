@@ -4,6 +4,7 @@ import queue
 import ssl
 import sys
 import threading
+import time
 import tkinter as tk
 import urllib.error
 import urllib.parse
@@ -17,6 +18,9 @@ if IS_WIN:
     import ctypes
     import ctypes.wintypes
     user32 = ctypes.windll.user32
+    user32.GetWindow.restype = ctypes.wintypes.HWND
+    user32.GetWindow.argtypes = [ctypes.wintypes.HWND, ctypes.c_uint]
+    user32.IsWindowVisible.argtypes = [ctypes.wintypes.HWND]
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
@@ -89,7 +93,7 @@ class ApiError(Exception):
         self.message = message
 
 
-def api(key, method, path, body=None):
+def api(key, method, path, body=None, timeout=15):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(SERVER + path, data=data, method=method)
     req.add_header("Authorization", "Bearer " + key)
@@ -98,10 +102,13 @@ def api(key, method, path, body=None):
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=20, context=SSL_CONTEXT) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as r:
             raw = r.read().decode("utf-8", "replace") or "{}"
     except urllib.error.HTTPError as e:
-        message = "Something went wrong (" + str(e.code) + ")"
+        if e.code in (502, 503, 504, 520, 521, 522, 523, 524, 530):
+            message = "The dashboard is offline right now. Try again in a minute."
+        else:
+            message = "Something went wrong (" + str(e.code) + ")"
         try:
             detail = json.loads(e.read().decode("utf-8")).get("detail")
             if isinstance(detail, str) and detail:
@@ -131,12 +138,41 @@ def hotkey_loop():
     MOD_NOREPEAT = 0x4000
     WM_HOTKEY = 0x0312
     if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x41):
-        hotkey_state["failed"] = True
+        poll_hotkey()
         return
     msg = ctypes.wintypes.MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
         if msg.message == WM_HOTKEY:
             hotkey_state["count"] += 1
+
+
+def poll_hotkey():
+    VK_CONTROL = 0x11
+    VK_SHIFT = 0x10
+    VK_A = 0x41
+    held = False
+    while True:
+        down = (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000 and user32.GetAsyncKeyState(VK_SHIFT) & 0x8000
+                and user32.GetAsyncKeyState(VK_A) & 0x8000)
+        if down and not held:
+            hotkey_state["count"] += 1
+        held = bool(down)
+        time.sleep(0.03)
+
+
+def already_running():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, "Local\\AirCanadaOverlaySingleInstance")
+    globals()["_instance_mutex"] = handle
+    return ctypes.get_last_error() == 183
+
+
+def show_running_window():
+    h = user32.FindWindowW(None, APP_NAME)
+    if h:
+        user32.ShowWindow(h, 5)
+        user32.SetWindowPos(h, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
 
 
 class Overlay:
@@ -146,9 +182,8 @@ class Overlay:
         self.root.title(APP_NAME)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", 0.92)
         self.root.configure(bg=BG)
-        self.root.geometry("+%d+%d" % (int(self.cfg.get("x", 40)), int(self.cfg.get("y", 120))))
+        self.root.geometry("+%d+%d" % self.start_position())
         self.results = queue.Queue()
         self.visible = True
         self.seen_hotkeys = 0
@@ -168,14 +203,38 @@ class Overlay:
         self.vol_dragging = False
         self.hotkey_busy = False
         self.noactivate = None
+        self.status_loading = False
+        self.status_seq = 0
+        self.status_fails = 0
         if self.cfg.get("key"):
             self.show_loading()
             self.load_flights()
         else:
             self.show_key()
         self.root.after(50, self.poll)
-        self.root.after(1000, self.keep_on_top)
+        self.root.after(1500, self.keep_on_top)
         self.root.after(5000, self.refresh_status)
+
+    def start_position(self):
+        try:
+            x = int(self.cfg.get("x", 40))
+            y = int(self.cfg.get("y", 120))
+        except (TypeError, ValueError):
+            x, y = 40, 120
+        if IS_WIN:
+            left = user32.GetSystemMetrics(76)
+            top = user32.GetSystemMetrics(77)
+            width = user32.GetSystemMetrics(78)
+            height = user32.GetSystemMetrics(79)
+        else:
+            left, top = 0, 0
+            width = self.root.winfo_screenwidth()
+            height = self.root.winfo_screenheight()
+        if width <= 0 or height <= 0:
+            return x, y
+        if x < left or x > left + width - 120 or y < top or y > top + height - 60:
+            return left + 40, top + 120
+        return x, y
 
     def run_bg(self, fn, done):
         def work():
@@ -184,14 +243,16 @@ class Overlay:
                 self.results.put((done, result, None))
             except ApiError as e:
                 self.results.put((done, None, e))
+            except Exception as e:
+                self.results.put((done, None, ApiError(0, "Something went wrong: " + str(e))))
         threading.Thread(target=work, daemon=True).start()
 
     def key(self):
         return self.cfg.get("key", "")
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, timeout=15):
         key = self.key()
-        return lambda: api(key, method, path, body)
+        return lambda: api(key, method, path, body, timeout)
 
     def handle_auth(self, err):
         if err and err.status == 401:
@@ -332,12 +393,7 @@ class Overlay:
             if self.handle_auth(err):
                 return
             if self.view == "loading" or self.view == "key":
-                if err.status == 403:
-                    self.cfg.pop("key", None)
-                    save_config(self.cfg)
-                    self.show_key(err.message)
-                else:
-                    self.show_retry(err.message)
+                self.show_retry(err.message)
             else:
                 self.set_message(err.message, True)
             return
@@ -515,11 +571,23 @@ class Overlay:
                 self.vol_value.configure(text=str(self.vol_level))
                 self.volume.configure(command=self.set_volume)
 
+    def status_done(self, seq):
+        def done(data, err):
+            self.status_loading = False
+            if seq != self.status_seq:
+                return
+            if err:
+                self.status_fails += 1
+            else:
+                self.status_fails = 0
+            self.status_loaded(data, err)
+        return done
+
     def status_loaded(self, data, err):
         if err:
             if self.handle_auth(err):
                 return
-            if err.status == 404 or err.status == 403:
+            if err.status == 404:
                 self.flight = None
                 self.cfg.pop("code", None)
                 save_config(self.cfg)
@@ -534,24 +602,28 @@ class Overlay:
             self.show_status()
 
     def refresh_status(self, once=False):
-        if self.flight and self.visible and self.view == "main" and not self.busy:
+        if self.flight and self.visible and self.view == "main" and not self.busy and not self.status_loading:
+            self.status_loading = True
             code = self.flight.get("code", "")
-            self.run_bg(self.call("GET", "/api/overlay/audio?code=" + urllib.parse.quote(code)), self.status_loaded)
+            self.run_bg(self.call("GET", "/api/overlay/audio?code=" + urllib.parse.quote(code), timeout=10),
+                        self.status_done(self.status_seq))
         if not once:
-            self.root.after(5000, self.refresh_status)
+            self.root.after(20000 if self.status_fails >= 3 else 5000, self.refresh_status)
 
     def action(self, name, body, working):
         if self.busy or not self.flight:
             return
         self.busy = True
+        self.status_seq += 1
         body = dict(body)
         body["code"] = self.flight.get("code", "")
         if working:
             self.set_message(working)
-        self.run_bg(self.call("POST", "/api/overlay/audio/" + name, body), self.action_done)
+        self.run_bg(self.call("POST", "/api/overlay/audio/" + name, body, timeout=40), self.action_done)
 
     def action_done(self, data, err):
         self.busy = False
+        self.status_seq += 1
         if err:
             if self.handle_auth(err):
                 return
@@ -582,6 +654,7 @@ class Overlay:
         if not self.flight:
             return
         body = {"code": self.flight.get("code", ""), "volume": self.vol_level}
+        self.status_seq += 1
         self.run_bg(self.call("POST", "/api/overlay/audio/volume", body), self.volume_done)
 
     def volume_done(self, data, err):
@@ -602,7 +675,11 @@ class Overlay:
         self.drag_y = event.y_root - self.root.winfo_y()
 
     def do_drag(self, event):
-        self.root.geometry("+%d+%d" % (event.x_root - self.drag_x, event.y_root - self.drag_y))
+        x = event.x_root - self.drag_x
+        y = event.y_root - self.drag_y
+        if x == self.root.winfo_x() and y == self.root.winfo_y():
+            return
+        self.root.geometry("+%d+%d" % (x, y))
 
     def end_drag(self, event):
         self.cfg["x"] = self.root.winfo_x()
@@ -636,6 +713,17 @@ class Overlay:
         user32.SetWindowLongW(h, GWL_EXSTYLE, style)
         self.force_top()
 
+    def covered(self):
+        h = self.hwnd()
+        above = user32.GetWindow(h, 3)
+        steps = 0
+        while above and steps < 64:
+            if user32.IsWindowVisible(above):
+                return True
+            above = user32.GetWindow(above, 3)
+            steps += 1
+        return False
+
     def force_top(self):
         if IS_WIN:
             HWND_TOPMOST = -1
@@ -646,8 +734,12 @@ class Overlay:
 
     def keep_on_top(self):
         if self.visible:
-            self.force_top()
-        self.root.after(1000, self.keep_on_top)
+            try:
+                if not IS_WIN or self.covered():
+                    self.force_top()
+            except Exception:
+                pass
+        self.root.after(1500, self.keep_on_top)
 
     def toggle(self):
         if self.visible:
@@ -695,5 +787,8 @@ class Overlay:
 
 if __name__ == "__main__":
     if IS_WIN:
+        if already_running():
+            show_running_window()
+            sys.exit(0)
         threading.Thread(target=hotkey_loop, daemon=True).start()
     Overlay().run()
