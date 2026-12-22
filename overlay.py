@@ -9,6 +9,7 @@ import tkinter as tk
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 APP_NAME = "Air Canada Overlay"
 SERVER = os.environ.get("ACO_SERVER", "https://dashboard.aircanadaptfs.com").rstrip("/")
@@ -36,6 +37,8 @@ RED_DARK = "#a51d26"
 BTN = "#2c3038"
 BTN_HOVER = "#3a3f49"
 GREEN = "#3fb37f"
+WHITE = "#f2f2f2"
+NOTICE_STEPS = [30, 15, 10, 5]
 
 TRACKS = [
     ("airport_ambience", "Airport"),
@@ -47,6 +50,30 @@ TRACKS = [
 ]
 
 hotkey_state = {"count": 0, "failed": False}
+
+
+def parse_iso(value):
+    try:
+        return datetime.strptime(str(value)[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def hhmm(value):
+    d = parse_iso(value)
+    return d.strftime("%H:%M") if d else ""
+
+
+def ago(value):
+    d = parse_iso(value)
+    if not d:
+        return ""
+    mins = int((datetime.now(timezone.utc) - d).total_seconds() // 60)
+    if mins < 1:
+        return "just now"
+    if mins < 60:
+        return str(mins) + " min ago"
+    return str(mins // 60) + " h ago"
 
 
 def make_ssl_context():
@@ -206,6 +233,14 @@ class Overlay:
         self.status_loading = False
         self.status_seq = 0
         self.status_fails = 0
+        self.role = "host"
+        self.event = None
+        self.ev = None
+        self.ev_frame = None
+        self.ev_loading = False
+        self.ev_seq = 0
+        self.notice_min = {}
+        self.confirm_open = None
         if self.cfg.get("key"):
             self.show_loading()
             self.load_flights()
@@ -214,6 +249,7 @@ class Overlay:
         self.root.after(50, self.poll)
         self.root.after(1500, self.keep_on_top)
         self.root.after(5000, self.refresh_status)
+        self.root.after(10000, self.refresh_event)
 
     def start_position(self):
         try:
@@ -333,16 +369,16 @@ class Overlay:
     def show_loading(self):
         self.view = "loading"
         outer = self.frame()
-        self.header(outer, "Cabin audio")
+        self.header(outer, "Air Canada")
         tk.Label(outer, text="Loading", fg=MUTED, bg=BG, font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(8, 0))
         self.after_build(False)
 
     def show_key(self, error=""):
         self.view = "key"
         outer = self.frame()
-        self.header(outer, "Cabin audio")
+        self.header(outer, "Air Canada")
         tk.Label(outer, text="Paste your overlay key", fg=TEXT, bg=BG, font=("Segoe UI Semibold", 10), anchor="w").pack(fill="x", pady=(8, 0))
-        tk.Label(outer, text="Make one in the dashboard under Settings, Audio overlay.", fg=MUTED, bg=BG,
+        tk.Label(outer, text="Make one in the dashboard under Settings.", fg=MUTED, bg=BG,
                  font=("Segoe UI", 9), anchor="w", justify="left", wraplength=300).pack(fill="x", pady=(2, 8))
         row = tk.Frame(outer, bg=BG)
         row.pack(fill="x")
@@ -398,7 +434,12 @@ class Overlay:
                 self.set_message(err.message, True)
             return
         self.username = data.get("username", "")
+        self.role = data.get("role") or "host"
+        self.event = data.get("event") or None
         self.flights = data.get("flights") or []
+        if self.role == "crew":
+            self.show_retry("This app is for hosts. Cabin crew use the AC 3012 Cabin Crew overlay or book.aircanadaptfs.com/crew.")
+            return
         saved = self.cfg.get("code")
         pick = next((f for f in self.flights if f.get("code") == saved), None)
         if pick is None and len(self.flights) == 1:
@@ -411,7 +452,7 @@ class Overlay:
     def show_retry(self, error):
         self.view = "retry"
         outer = self.frame()
-        self.header(outer, "Cabin audio")
+        self.header(outer, "Air Canada")
         self.message = error
         self.message_bad = True
         self.message_label(outer)
@@ -480,9 +521,11 @@ class Overlay:
         self.cfg["code"] = f.get("code")
         save_config(self.cfg)
         self.status = None
+        self.ev = None
         self.message = ""
         self.show_main()
         self.refresh_status(once=True)
+        self.refresh_event(once=True)
 
     def show_main(self):
         if not self.flight:
@@ -532,6 +575,11 @@ class Overlay:
         if not small:
             self.make_button(bottom, "Leave", self.leave).pack(side="right", padx=(0, 4))
         self.message_label(outer, small)
+        self.ev_frame = None
+        if not small and self.flight.get("event") and self.event:
+            self.ev_frame = tk.Frame(outer, bg=BG)
+            self.ev_frame.pack(fill="x")
+            self.draw_event()
         if not small:
             hint = "Hotkey busy, close with X" if self.hotkey_busy else "Ctrl+Shift+A to hide or show"
             tk.Label(outer, text=hint, fg=RED if self.hotkey_busy else MUTED, bg=BG, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(8, 0))
@@ -664,6 +712,176 @@ class Overlay:
             if err.status != 409:
                 self.set_message(err.message, True)
 
+    def dep(self):
+        ids = [d.get("id") for d in (self.event or {}).get("deps", [])]
+        saved = self.cfg.get("dep")
+        if saved in ids:
+            return saved
+        return (self.event or {}).get("default_dep") or (ids[0] if ids else "")
+
+    def set_dep(self, dep):
+        if dep == self.dep():
+            return
+        self.cfg["dep"] = dep
+        save_config(self.cfg)
+        self.ev = None
+        self.confirm_open = None
+        self.draw_event()
+        self.refresh_event(once=True)
+
+    def section(self, parent, text):
+        tk.Label(parent, text=text.upper(), fg=MUTED, bg=BG, font=("Segoe UI Semibold", 8), anchor="w").pack(fill="x", pady=(12, 4))
+
+    def dep_switch(self, parent):
+        self.section(parent, "Departure")
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x")
+        cur = self.dep()
+        deps = (self.event or {}).get("deps", [])
+        for i, d in enumerate(deps):
+            on = d.get("id") == cur
+            b = self.make_button(row, d.get("departs", ""), lambda x=d.get("id"): self.set_dep(x), color=WHITE if on else BTN,
+                                 hover=WHITE if on else BTN_HOVER)
+            if on:
+                b.configure(fg=BG, font=("Segoe UI Semibold", 9))
+            b.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 2, 0))
+            row.columnconfigure(i, weight=1, uniform="d")
+
+    def draw_event(self):
+        f = self.ev_frame
+        if f is None or not f.winfo_exists():
+            return
+        for w in f.winfo_children():
+            w.destroy()
+        self.dep_switch(f)
+        self.section(f, "Boarding groups")
+        ev = self.ev
+        if ev is None:
+            tk.Label(f, text="Loading", fg=MUTED, bg=BG, font=("Segoe UI", 9), anchor="w").pack(fill="x")
+            self.after_build(True)
+            return
+        manage = bool(ev.get("can_manage"))
+        latest = None
+        for g in ev.get("groups", []):
+            n = g.get("n")
+            row = tk.Frame(f, bg=CARD, padx=8, pady=5)
+            row.pack(fill="x", pady=2)
+            tk.Label(row, text="Group " + str(n), fg=TEXT, bg=CARD, font=("Segoe UI Semibold", 9)).pack(side="left")
+            if g.get("open"):
+                tk.Label(row, text="Open", fg=GREEN, bg=CARD, font=("Segoe UI Semibold", 9)).pack(side="right")
+                if latest is None or str(g.get("opened_at") or "") > str(latest.get("opened_at") or ""):
+                    latest = g
+            elif manage:
+                confirming = self.confirm_open == (self.dep(), n)
+                ob = self.make_button(row, "Sure?" if confirming else "Open", lambda x=n: self.open_group(x), color=RED, hover=RED_DARK)
+                ob.pack(side="right")
+                self.make_button(row, "Ping", lambda x=n: self.ping_group(x)).pack(side="right", padx=(0, 3))
+                mins = self.notice_min.get(n, 10)
+                self.make_button(row, str(mins) + " min", lambda x=n: self.cycle_notice(x)).pack(side="right", padx=(0, 3))
+            else:
+                tk.Label(row, text="Closed", fg=MUTED, bg=CARD, font=("Segoe UI", 9)).pack(side="right")
+        if latest:
+            who = latest.get("opened_by") or ""
+            text = "Group " + str(latest.get("n")) + " opened " + ago(latest.get("opened_at")) + (" by " + who if who else "") + "."
+            tk.Label(f, text=text, fg=MUTED, bg=BG, font=("Segoe UI", 8), anchor="w").pack(fill="x", pady=(4, 0))
+        self.section(f, "Pressed join server")
+        joins = ev.get("joins") or []
+        if not joins:
+            tk.Label(f, text="Nobody yet.", fg=MUTED, bg=BG, font=("Segoe UI", 9), anchor="w").pack(fill="x")
+        for j in joins[-8:]:
+            row = tk.Frame(f, bg=CARD, padx=8, pady=3)
+            row.pack(fill="x", pady=1)
+            tk.Label(row, text=j.get("roblox") or j.get("name") or "", fg=TEXT, bg=CARD, font=("Segoe UI", 9)).pack(side="left")
+            count = int(j.get("count") or 1)
+            if count > 1:
+                tk.Label(row, text=str(count) + " times, last " + hhmm(j.get("last")), fg=RED, bg=CARD, font=("Segoe UI Semibold", 8)).pack(side="right")
+            else:
+                tk.Label(row, text="Group " + str(j.get("group") or 3) + ", " + hhmm(j.get("first")), fg=MUTED, bg=CARD, font=("Segoe UI", 8)).pack(side="right")
+        self.after_build(True)
+
+    def refresh_event(self, once=False):
+        want = (self.visible and self.view == "main" and self.ev_frame is not None and not self.ev_loading
+                and self.flight and self.flight.get("event"))
+        if want:
+            self.ev_loading = True
+            seq = self.ev_seq
+            path = "/api/overlay/event?joins=1&dep=" + urllib.parse.quote(self.dep())
+            self.run_bg(self.call("GET", path, timeout=10), lambda d, e, s=seq: self.event_loaded(d, e, s))
+        if not once:
+            self.root.after(10000, self.refresh_event)
+
+    def event_loaded(self, data, err, seq):
+        self.ev_loading = False
+        if seq != self.ev_seq:
+            return
+        if err:
+            if self.handle_auth(err):
+                return
+            return
+        if data.get("dep") != self.dep():
+            return
+        self.ev = data
+        if self.view == "main":
+            self.draw_event()
+
+    def cycle_notice(self, n):
+        cur = self.notice_min.get(n, 10)
+        i = NOTICE_STEPS.index(cur) if cur in NOTICE_STEPS else 0
+        self.notice_min[n] = NOTICE_STEPS[(i + 1) % len(NOTICE_STEPS)]
+        self.draw_event()
+
+    def ping_group(self, n):
+        if self.busy:
+            return
+        self.busy = True
+        body = {"dep": self.dep(), "minutes": self.notice_min.get(n, 10)}
+        self.set_message("Sending ping")
+        self.run_bg(self.call("POST", "/api/overlay/event/groups/" + str(n) + "/notice", body, timeout=20), self.ping_done)
+
+    def ping_done(self, data, err):
+        self.busy = False
+        if err:
+            if self.handle_auth(err):
+                return
+            self.set_message(err.message, True)
+            return
+        self.set_message(data.get("message") or "Ping sent.")
+
+    def open_group(self, n):
+        key = (self.dep(), n)
+        if self.confirm_open != key:
+            self.confirm_open = key
+            self.draw_event()
+            self.root.after(4000, lambda: self.clear_confirm(key))
+            return
+        if self.busy:
+            return
+        self.confirm_open = None
+        self.busy = True
+        self.ev_seq += 1
+        self.set_message("Opening group " + str(n))
+        self.run_bg(self.call("POST", "/api/overlay/event/groups/" + str(n), {"dep": self.dep(), "open": True}, timeout=20), self.group_done)
+
+    def clear_confirm(self, key):
+        if self.confirm_open == key:
+            self.confirm_open = None
+            if self.view == "main":
+                self.draw_event()
+
+    def group_done(self, data, err):
+        self.busy = False
+        if err:
+            if self.handle_auth(err):
+                return
+            self.set_message(err.message, True)
+            return
+        if self.ev is not None and data.get("dep") == self.dep():
+            self.ev["groups"] = data.get("groups") or self.ev.get("groups")
+        warning = data.get("warning") or ""
+        self.set_message(warning, True) if warning else self.set_message("")
+        self.draw_event()
+        self.refresh_event(once=True)
+
     def toggle_size(self):
         self.compact = not self.compact
         self.cfg["compact"] = self.compact
@@ -751,6 +969,7 @@ class Overlay:
             self.apply_window_style()
             self.visible = True
             self.refresh_status(once=True)
+            self.refresh_event(once=True)
 
     def poll(self):
         if hotkey_state["failed"]:
