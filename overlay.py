@@ -37,7 +37,6 @@ RED_DARK = "#a51d26"
 BTN = "#2c3038"
 BTN_HOVER = "#3a3f49"
 GREEN = "#3fb37f"
-GOLD = "#e0b07a"
 WHITE = "#f2f2f2"
 NOTICE_STEPS = [30, 15, 10, 5]
 
@@ -242,10 +241,6 @@ class Overlay:
         self.ev_seq = 0
         self.notice_min = {}
         self.confirm_open = None
-        self.search_job = None
-        self.search_seq = 0
-        self.results_frame = None
-        self.last_results = None
         if self.cfg.get("key"):
             self.show_loading()
             self.load_flights()
@@ -443,7 +438,7 @@ class Overlay:
         self.event = data.get("event") or None
         self.flights = data.get("flights") or []
         if self.role == "crew":
-            self.show_crew()
+            self.show_retry("This app is for hosts. Cabin crew use the AC 3012 Cabin Crew overlay or book.aircanadaptfs.com/crew.")
             return
         saved = self.cfg.get("code")
         pick = next((f for f in self.flights if f.get("code") == saved), None)
@@ -731,12 +726,8 @@ class Overlay:
         save_config(self.cfg)
         self.ev = None
         self.confirm_open = None
-        if self.view == "crew":
-            self.show_crew()
-            self.run_search()
-        else:
-            self.draw_event()
-            self.refresh_event(once=True)
+        self.draw_event()
+        self.refresh_event(once=True)
 
     def section(self, parent, text):
         tk.Label(parent, text=text.upper(), fg=MUTED, bg=BG, font=("Segoe UI Semibold", 8), anchor="w").pack(fill="x", pady=(12, 4))
@@ -891,142 +882,6 @@ class Overlay:
         self.draw_event()
         self.refresh_event(once=True)
 
-    def show_crew(self):
-        self.view = "crew"
-        ev = self.event or {}
-        outer = self.frame()
-        self.header(outer, ev.get("number") or "Air Canada", (ev.get("from", "") + " to " + ev.get("to", "")) if ev.get("from") else None)
-        if not ev.get("deps"):
-            tk.Label(outer, text="There is no event flight right now.", fg=MUTED, bg=BG, font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(8, 0))
-            self.after_build(False)
-            return
-        self.dep_switch(outer)
-        self.section(outer, "Check a passenger")
-        self.search_entry = tk.Entry(outer, bg=CARD, fg=TEXT, insertbackground=TEXT, relief="flat", font=("Consolas", 10),
-                                     width=34, highlightthickness=1, highlightbackground=BTN, highlightcolor=RED)
-        self.search_entry.pack(fill="x", ipady=5)
-        self.search_entry.insert(0, getattr(self, "query", ""))
-        self.search_entry.bind("<KeyRelease>", self.search_typed)
-        self.results_frame = tk.Frame(outer, bg=BG)
-        self.results_frame.pack(fill="x")
-        self.message = ""
-        self.message_label(outer)
-        bottom = tk.Frame(outer, bg=BG)
-        bottom.pack(fill="x", pady=(8, 0))
-        hint = "Hotkey busy, close with X" if self.hotkey_busy else "Ctrl+Shift+A to hide or show"
-        tk.Label(bottom, text=hint, fg=RED if self.hotkey_busy else MUTED, bg=BG, font=("Segoe UI", 8)).pack(side="left")
-        self.make_link(bottom, "Change key", self.change_key).pack(side="right")
-        self.draw_results()
-        self.after_build(False)
-        self.root.after(100, self.focus_search)
-
-    def focus_search(self):
-        try:
-            self.root.focus_force()
-            self.search_entry.focus_set()
-            self.search_entry.icursor("end")
-        except Exception:
-            pass
-
-    def search_typed(self, event=None):
-        self.query = self.search_entry.get().strip()
-        if self.search_job is not None:
-            self.root.after_cancel(self.search_job)
-        self.search_job = self.root.after(300, self.run_search)
-
-    def run_search(self):
-        self.search_job = None
-        q = getattr(self, "query", "")
-        self.search_seq += 1
-        if len(q) < 2:
-            self.last_results = None
-            self.draw_results()
-            return
-        seq = self.search_seq
-        path = "/api/overlay/event/search?q=" + urllib.parse.quote(q) + "&dep=" + urllib.parse.quote(self.dep())
-        self.run_bg(self.call("GET", path, timeout=10), lambda d, e, s=seq: self.search_done(d, e, s))
-
-    def search_done(self, data, err, seq):
-        if seq != self.search_seq:
-            return
-        if err:
-            if self.handle_auth(err):
-                return
-            self.set_message(err.message, True)
-            return
-        self.set_message("")
-        self.last_results = data.get("results") or []
-        self.draw_results()
-
-    def result_card(self, parent, color, title, tag, lines):
-        card = tk.Frame(parent, bg=color)
-        card.pack(fill="x", pady=(6, 0))
-        body = tk.Frame(card, bg=CARD, padx=10, pady=6)
-        body.pack(fill="x", padx=(3, 0))
-        top = tk.Frame(body, bg=CARD)
-        top.pack(fill="x")
-        tk.Label(top, text=title, fg=TEXT, bg=CARD, font=("Segoe UI Semibold", 10)).pack(side="left")
-        if tag:
-            tk.Label(top, text=tag, fg=MUTED, bg=BTN, font=("Segoe UI", 7), padx=4).pack(side="left", padx=(6, 0))
-        for line in lines:
-            tk.Label(body, text=line, fg=MUTED, bg=CARD, font=("Segoe UI", 9), anchor="w", justify="left").pack(fill="x")
-        return body
-
-    def draw_results(self):
-        f = self.results_frame
-        if f is None or not f.winfo_exists():
-            return
-        for w in f.winfo_children():
-            w.destroy()
-        res = self.last_results
-        if res is None:
-            self.after_build(False)
-            return
-        if not res:
-            self.result_card(f, RED, "Not booked", None, ["No booking for this Roblox or Discord name."])
-        for r in res:
-            joined = bool(r.get("joined"))
-            sig = r.get("cabin") == "signature"
-            color = GREEN if joined else (GOLD if sig else BTN)
-            if r.get("matched") == "discord":
-                title, tag, other = r.get("discord_name"), "Discord", "Roblox: " + str(r.get("roblox") or "")
-            else:
-                title, tag, other = r.get("roblox"), "Roblox", "Discord: " + str(r.get("discord_name") or "")
-            cabin = r.get("cabin_name") or ""
-            if r.get("seat"):
-                cabin += ", seat " + r.get("seat")
-            cabin += ", Group " + str(r.get("group") or "")
-            lines = [other, cabin]
-            if r.get("other_dep"):
-                lines.append("Booked on the " + str(r.get("departs") or "") + " departure")
-            if joined:
-                lines.append("Joined" + (", marked by " + r.get("joined_by") if r.get("joined_by") else ""))
-            else:
-                lines.append("Ref " + str(r.get("ref") or ""))
-            body = self.result_card(f, color, title, tag, lines)
-            btns = tk.Frame(body, bg=CARD)
-            btns.pack(fill="x", pady=(4, 0))
-            if joined:
-                self.make_link(btns, "Undo", lambda ref=r.get("ref"): self.mark(ref, False)).pack(side="left")
-            else:
-                self.make_button(btns, "Mark joined", lambda ref=r.get("ref"): self.mark(ref, True), color=RED, hover=RED_DARK).pack(side="left")
-        self.after_build(False)
-
-    def mark(self, ref, joined):
-        if self.busy:
-            return
-        self.busy = True
-        self.run_bg(self.call("POST", "/api/overlay/event/checkin/" + urllib.parse.quote(str(ref)), {"joined": joined}, timeout=15), self.mark_done)
-
-    def mark_done(self, data, err):
-        self.busy = False
-        if err:
-            if self.handle_auth(err):
-                return
-            self.set_message(err.message, True)
-            return
-        self.run_search()
-
     def toggle_size(self):
         self.compact = not self.compact
         self.cfg["compact"] = self.compact
@@ -1122,8 +977,6 @@ class Overlay:
             self.hotkey_busy = True
             if self.view == "main" and not self.compact:
                 self.show_main()
-            elif self.view == "crew":
-                self.show_crew()
         if hotkey_state["count"] != self.seen_hotkeys:
             self.seen_hotkeys = hotkey_state["count"]
             self.toggle()
